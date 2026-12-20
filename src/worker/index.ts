@@ -120,9 +120,17 @@ async function runLlamaJson<T>(
 
 function getDifficultyInstruction(difficulty: VivaDifficulty): string {
   if (difficulty === "easy") {
-    return "Mode: EASY. Ask clear, foundational oral-defense questions about what a specific line does or why it is written that way. Grade encouragingly while still noting any key missing concepts.";
+    return [
+      "Mode: EASY (Supportive Coach).",
+      "Questions: Ask clear, foundational 'what does this line do?' or 'why is this line needed?' questions.",
+      "Grading: Grade forgivingly. Reward core intuition even if formal terminology is omitted, and use encouraging verdicts (e.g., 'Good intuition', 'Solid start', 'Almost there').",
+    ].join(" ");
   }
-  return "Mode: STRICT. Act as an adversarial oral-defense examiner. Probe subtle edge cases, undefined behavior, memory/pointer safety, time/space complexity, concurrency, or SQL semantics on a specific line. Grade rigorously.";
+  return [
+    "Mode: STRICT (Adversarial Examiner).",
+    "Questions: Ask probing, high-bar questions targeting subtle edge cases, memory/pointer aliasing or undefined behavior, time/space complexity, concurrency/visibility, or SQL tie-breaking/NULL semantics.",
+    "Grading: Grade harshly. Deduct points for vague answers, hand-waving, or missing exact technical terminology, and use blunt verdicts (e.g., 'Vague explanation', 'Missed edge case', 'Precise defense').",
+  ].join(" ");
 }
 
 function normalizeLanguage(lang?: VivaLanguage): string {
@@ -183,13 +191,16 @@ async function handleGrade(
   const { numbered, totalLines } = numberCodeLines(req.code);
   const langLabel = normalizeLanguage(language);
   const askedLine = clampNumber(req.line, 1, totalLines, 1);
-  const studentAnswer = req.answer.trim() || "I don't know.";
+  const studentAnswer = req.answer.trim() || "No answer provided before timeout.";
+  const isTimeoutOrBlank =
+    studentAnswer.toLowerCase().includes("no answer provided before timeout") ||
+    studentAnswer.toLowerCase().includes("don't know");
 
   const systemPrompt = [
     `You are VivaGuard, a timed ${langLabel} oral code-defense examiner grading a student's spoken/typed answer.`,
     getDifficultyInstruction(difficulty),
-    `Evaluate the student's answer strictly against the code and the asked line (${askedLine}).`,
-    `If the student says "I don't know" or gives an empty/irrelevant answer, score 0-2 and explain clearly.`,
+    `Evaluate the student's answer against the code and the asked line (${askedLine}).`,
+    `If the student timed out, gave no answer, or said "I don't know", score 0 and explain clearly what was expected.`,
     `Also generate the next follow-up question on a different line between 1 and ${totalLines}.`,
     `Respond ONLY with valid JSON matching:`,
     `{"score": number (integer 0-10), "verdict": string (2-5 words), "missed": string[] (1-3 concise bullet points), "model_answer": string (exactly 2 concise sentences), "next_question": string, "next_line": number (integer 1..${totalLines})}`,
@@ -205,10 +216,14 @@ async function handleGrade(
 
   const parsed = await runLlamaJson<Partial<VivaGradeResponse>>(env, systemPrompt, userPrompt);
 
-  const score = clampNumber(parsed?.score, 0, 10, studentAnswer.toLowerCase().includes("don't know") ? 0 : 5);
+  const score = isTimeoutOrBlank
+    ? 0
+    : clampNumber(parsed?.score, 0, 10, 5);
   const verdict =
     typeof parsed?.verdict === "string" && parsed.verdict.trim().length > 0
       ? parsed.verdict.trim()
+      : isTimeoutOrBlank
+      ? "Timed out — 0/10"
       : score >= 7
       ? "Solid defense"
       : score >= 4
