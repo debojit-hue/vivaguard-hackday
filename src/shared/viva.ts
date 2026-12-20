@@ -1,3 +1,5 @@
+export type VivaMode = "code" | "theory";
+
 export type VivaLanguage = "c" | "python" | "sql" | "java";
 
 export type VivaDifficulty = "easy" | "strict";
@@ -12,7 +14,10 @@ export interface VivaHistoryTurn {
 
 export interface VivaQuestionRequest {
   action: "question";
-  code: string;
+  mode?: VivaMode;
+  code?: string;
+  topic?: string;
+  notes?: string;
   language?: VivaLanguage;
   difficulty?: VivaDifficulty;
   history?: VivaHistoryTurn[];
@@ -20,7 +25,10 @@ export interface VivaQuestionRequest {
 
 export interface VivaGradeRequest {
   action: "grade";
-  code: string;
+  mode?: VivaMode;
+  code?: string;
+  topic?: string;
+  notes?: string;
   language?: VivaLanguage;
   difficulty?: VivaDifficulty;
   question: string;

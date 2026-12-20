@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   ArrowRight,
   Award,
+  BookOpen,
   CheckCircle2,
   Clock,
   Code2,
+  FileText,
   HelpCircle,
   Lock,
   Mic,
@@ -17,21 +19,26 @@ import {
   ShieldAlert,
   Sun,
   Trophy,
+  Upload,
   X,
 } from "lucide-react";
 import { LANGUAGE_LABELS, PRESET_SNIPPETS } from "./shared/snippets";
 import { detectLanguageMismatch } from "./shared/detectLanguage";
 import { CODE_THEMES, CODE_THEME_LIST, type CodeThemeId } from "./shared/codeThemes";
 import { tokenizeCodeLines, type SyntaxTokenType } from "./shared/syntaxHighlighter";
+import { THEORY_SUBJECTS } from "./shared/theoryTopics";
+import { extractPdfText } from "./shared/extractPdfText";
 import type {
   VivaDifficulty,
   VivaGradeResponse,
   VivaHistoryTurn,
   VivaLanguage,
+  VivaMode,
   VivaQuestionResponse,
 } from "./shared/viva";
 
 const ROUND_SECONDS = 30;
+const MAX_NOTES_CHARS = 12000;
 const THEME_STORAGE_KEY = "vivaguard-theme";
 const CODE_THEME_STORAGE_KEY = "vivaguard-code-theme";
 const LANGUAGES: VivaLanguage[] = ["c", "python", "java", "sql"];
@@ -111,9 +118,22 @@ export default function App() {
 
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [codeTheme, setCodeTheme] = useState<CodeThemeId>(() => getInitialCodeTheme(getInitialTheme()));
+  const [mode, setMode] = useState<VivaMode>("code");
   const [language, setLanguage] = useState<VivaLanguage>(defaultSnippet.language);
   const [selectedSnippetId, setSelectedSnippetId] = useState<string>(defaultSnippet.id);
   const [code, setCode] = useState<string>(defaultSnippet.code);
+
+  // Theory Viva state
+  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(THEORY_SUBJECTS[0].id);
+  const [selectedTopic, setSelectedTopic] = useState<string>(THEORY_SUBJECTS[0].topics[0]);
+  const [customTopic, setCustomTopic] = useState<string>("");
+  const [theoryNotes, setTheoryNotes] = useState<string>("");
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [notesUploadNotice, setNotesUploadNotice] = useState<string | null>(null);
+  const [isExtractingPdf, setIsExtractingPdf] = useState<boolean>(false);
+  const [isDraggingNotes, setIsDraggingNotes] = useState<boolean>(false);
+  const notesFileInputRef = useRef<HTMLInputElement | null>(null);
+
   const [difficulty, setDifficulty] = useState<VivaDifficulty>("strict");
   const [sessionLength, setSessionLength] = useState<3 | 5>(3);
 
@@ -186,9 +206,16 @@ export default function App() {
     [codeLines, language]
   );
 
+  const activeTheorySubject = useMemo(
+    () => THEORY_SUBJECTS.find((s) => s.id === selectedSubjectId) ?? THEORY_SUBJECTS[0],
+    [selectedSubjectId]
+  );
+
+  const activeTheoryTopic = customTopic.trim() || selectedTopic;
+
   const detectedMismatch = useMemo(
-    () => detectLanguageMismatch(code, language),
-    [code, language]
+    () => (mode === "code" ? detectLanguageMismatch(code, language) : null),
+    [mode, code, language]
   );
 
   const runningAverage = useMemo(() => {
@@ -346,14 +373,99 @@ export default function App() {
     setErrorMsg(null);
   };
 
+  const handleNotesFile = async (file: File) => {
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith(".pdf")) {
+      setIsExtractingPdf(true);
+      setNotesUploadNotice(null);
+      try {
+        const result = await extractPdfText(file, MAX_NOTES_CHARS);
+        if (!result.text) {
+          setNotesUploadNotice(
+            "This appears to be a scanned/image-only PDF (0 extractable characters). Paste key excerpts below or export as .txt / .md."
+          );
+          return;
+        }
+        setTheoryNotes(result.text);
+        setUploadedFileName(file.name);
+        if (result.truncated) {
+          setNotesUploadNotice(
+            `Extracted first ${MAX_NOTES_CHARS.toLocaleString()} characters from ${file.name} (${result.pageCount} pages) for fast grading.`
+          );
+        } else {
+          setNotesUploadNotice(null);
+        }
+      } catch {
+        setNotesUploadNotice(
+          "Could not extract text from this PDF. Try pasting key excerpts below or exporting as .txt / .md."
+        );
+      } finally {
+        setIsExtractingPdf(false);
+      }
+      return;
+    }
+
+    const isSupportedText =
+      lowerName.endsWith(".txt") || lowerName.endsWith(".md") || lowerName.endsWith(".csv");
+    if (!isSupportedText) {
+      setNotesUploadNotice(
+        "Unsupported file type. Drop a .pdf, .txt, .md, or .csv file, or paste excerpts below."
+      );
+      return;
+    }
+
+    try {
+      const raw = await file.text();
+      const normalized = raw.replace(/\r\n/g, "\n").trim();
+      if (!normalized) {
+        setNotesUploadNotice("Selected file is empty.");
+        return;
+      }
+      if (normalized.length > MAX_NOTES_CHARS) {
+        setTheoryNotes(normalized.slice(0, MAX_NOTES_CHARS));
+        setUploadedFileName(file.name);
+        setNotesUploadNotice(
+          `Loaded first ${MAX_NOTES_CHARS.toLocaleString()} characters of ${file.name} for fast grading.`
+        );
+      } else {
+        setTheoryNotes(normalized);
+        setUploadedFileName(file.name);
+        setNotesUploadNotice(null);
+      }
+    } catch {
+      setNotesUploadNotice("Could not read file. Try pasting your notes directly below.");
+    }
+  };
+
+  const clearTheoryNotes = () => {
+    setTheoryNotes("");
+    setUploadedFileName(null);
+    setNotesUploadNotice(null);
+    if (notesFileInputRef.current) {
+      notesFileInputRef.current.value = "";
+    }
+  };
+
+  const handleModeChange = (nextMode: VivaMode) => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    resetSession();
+  };
+
   const startViva = async () => {
-    if (!code.trim()) {
-      setErrorMsg("Enter or select a code snippet before starting.");
+    if (mode === "code") {
+      if (!code.trim()) {
+        setErrorMsg("Enter or select a code snippet before starting.");
+        return;
+      }
+      if (detectedMismatch) {
+        return;
+      }
+    } else if (!activeTheoryTopic && !theoryNotes.trim()) {
+      setErrorMsg("Select a topic or paste lecture notes before starting.");
       return;
     }
-    if (detectedMismatch) {
-      return;
-    }
+
     stopListening();
     setErrorMsg(null);
     setGradeResult(null);
@@ -364,23 +476,36 @@ export default function App() {
     setPhase("loading_question");
 
     try {
+      const payload =
+        mode === "theory"
+          ? {
+              action: "question",
+              mode: "theory",
+              topic: activeTheoryTopic,
+              notes: theoryNotes,
+              difficulty,
+              history: [],
+            }
+          : {
+              action: "question",
+              mode: "code",
+              code,
+              language,
+              difficulty,
+              history: [],
+            };
+
       const res = await fetch("/api/viva", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "question",
-          code,
-          language,
-          difficulty,
-          history: [],
-        }),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json()) as VivaQuestionResponse & { error?: string };
       if (!res.ok) {
         throw new Error(data.error || "Failed to generate viva question.");
       }
       setCurrentQuestion(data.question);
-      setActiveLine(data.line);
+      setActiveLine(mode === "theory" ? null : data.line);
       setSecondsLeft(ROUND_SECONDS);
       setPhase("answering");
     } catch (err) {
@@ -391,7 +516,7 @@ export default function App() {
 
   const submitAnswer = useCallback(
     async (overrideAnswer?: string, isTimeout = false) => {
-      if (phase !== "answering" || activeLine === null) return;
+      if (phase !== "answering" || (mode === "code" && activeLine === null)) return;
       stopListening();
       setTimedOutThisRound(isTimeout);
       const finalAnswer = (overrideAnswer ?? answer).trim() || "No answer provided before timeout.";
@@ -401,19 +526,35 @@ export default function App() {
       const apiHistory: VivaHistoryTurn[] = history.map(({ missed: _m, ...rest }) => rest);
 
       try {
+        const payload =
+          mode === "theory"
+            ? {
+                action: "grade",
+                mode: "theory",
+                topic: activeTheoryTopic,
+                notes: theoryNotes,
+                difficulty,
+                question: currentQuestion,
+                line: 1,
+                answer: finalAnswer,
+                history: apiHistory,
+              }
+            : {
+                action: "grade",
+                mode: "code",
+                code,
+                language,
+                difficulty,
+                question: currentQuestion,
+                line: activeLine ?? 1,
+                answer: finalAnswer,
+                history: apiHistory,
+              };
+
         const res = await fetch("/api/viva", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "grade",
-            code,
-            language,
-            difficulty,
-            question: currentQuestion,
-            line: activeLine,
-            answer: finalAnswer,
-            history: apiHistory,
-          }),
+          body: JSON.stringify(payload),
         });
         const data = (await res.json()) as VivaGradeResponse & { error?: string };
         if (!res.ok) {
@@ -430,7 +571,7 @@ export default function App() {
           ...history,
           {
             question: currentQuestion,
-            line: activeLine,
+            line: activeLine ?? 1,
             answer: finalAnswer,
             score: clampedScore,
             verdict: normalized.verdict,
@@ -452,10 +593,13 @@ export default function App() {
     },
     [
       phase,
+      mode,
       activeLine,
       stopListening,
       answer,
       history,
+      activeTheoryTopic,
+      theoryNotes,
       code,
       language,
       difficulty,
@@ -475,7 +619,7 @@ export default function App() {
     }
     stopListening();
     setCurrentQuestion(gradeResult.next_question);
-    setActiveLine(gradeResult.next_line);
+    setActiveLine(mode === "theory" ? null : gradeResult.next_line);
     setAnswer("");
     setGradeResult(null);
     setTimedOutThisRound(false);
@@ -554,26 +698,62 @@ export default function App() {
 
             <div className="hidden sm:block h-4 w-px bg-slate-200 dark:bg-slate-800" />
 
-            {/* Segmented Language Tabs */}
-            <nav
-              aria-label="Programming language"
+            {/* Mode Switcher: Code Viva | Theory Viva */}
+            <div
+              role="tablist"
+              aria-label="Viva mode"
               className="flex items-center bg-slate-100 dark:bg-[#05070E] border border-slate-200 dark:border-slate-800 rounded-md p-0.5"
             >
-              {LANGUAGES.map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  onClick={() => handleLanguageChange(lang)}
-                  className={`px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
-                    language === lang
-                      ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm"
-                      : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
-                  }`}
-                >
-                  {LANGUAGE_LABELS[lang]}
-                </button>
-              ))}
-            </nav>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "code"}
+                onClick={() => handleModeChange("code")}
+                className={`px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
+                  mode === "code"
+                    ? "bg-amber-500 text-slate-950 font-semibold shadow-xs"
+                    : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                Code Viva
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "theory"}
+                onClick={() => handleModeChange("theory")}
+                className={`px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
+                  mode === "theory"
+                    ? "bg-amber-500 text-slate-950 font-semibold shadow-xs"
+                    : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                Theory Viva
+              </button>
+            </div>
+
+            {/* Segmented Language Tabs (Code Viva only) */}
+            {mode === "code" && (
+              <nav
+                aria-label="Programming language"
+                className="flex items-center bg-slate-100 dark:bg-[#05070E] border border-slate-200 dark:border-slate-800 rounded-md p-0.5"
+              >
+                {LANGUAGES.map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    onClick={() => handleLanguageChange(lang)}
+                    className={`px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
+                      language === lang
+                        ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm"
+                        : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    {LANGUAGE_LABELS[lang]}
+                  </button>
+                ))}
+              </nav>
+            )}
           </div>
 
           {/* Right Command Controls */}
@@ -666,7 +846,8 @@ export default function App() {
 
       {/* Main 2-Column Studio Workspace */}
       <main className="flex-1 min-h-0 max-w-[1460px] w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* 2. Code Defense Canvas (Left) */}
+        {/* 2. Left Panel: Code Defense Canvas OR Theory Viva Setup */}
+        {mode === "code" ? (
         <section className="lg:col-span-7 min-h-[440px] lg:min-h-0 flex flex-col rounded-lg border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0A0F1C] overflow-hidden shadow-sm dark:shadow-2xl transition-colors">
           {/* Preset Snippet Bar */}
           <div className="shrink-0 border-b border-slate-200 dark:border-slate-800/90 bg-slate-50 dark:bg-[#0D1322] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
@@ -838,6 +1019,233 @@ export default function App() {
             </div>
           </div>
         </section>
+        ) : (
+        <section className="lg:col-span-7 min-h-[440px] lg:min-h-0 flex flex-col rounded-lg border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0A0F1C] overflow-hidden shadow-sm dark:shadow-2xl transition-colors">
+          {/* Theory Setup Header */}
+          <div className="shrink-0 border-b border-slate-200 dark:border-slate-800/90 bg-slate-50 dark:bg-[#0D1322] px-4 py-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <BookOpen className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              <span className="font-semibold text-slate-900 dark:text-white">
+                Theory Viva Setup
+              </span>
+              <span className="text-slate-300 dark:text-slate-600">•</span>
+              <span className="text-slate-500 dark:text-slate-400">
+                CS &amp; Engineering Oral Exam
+              </span>
+            </div>
+            <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/35 text-[11px] font-medium text-amber-900 dark:text-amber-200">
+              {activeTheoryTopic || "Custom Notes"}
+            </span>
+          </div>
+
+          {/* Theory Setup Body */}
+          <div className="flex-1 min-h-0 p-4 sm:p-5 flex flex-col gap-4 overflow-y-auto">
+            {/* Subject Selector */}
+            <div>
+              <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
+                1. Choose Subject
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {THEORY_SUBJECTS.map((subj) => {
+                  const isSelected = subj.id === activeTheorySubject.id;
+                  return (
+                    <button
+                      key={subj.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedSubjectId(subj.id);
+                        setSelectedTopic(subj.topics[0]);
+                        setCustomTopic("");
+                        resetSession();
+                      }}
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                        isSelected
+                          ? "bg-amber-100 dark:bg-amber-500/15 border-amber-400 dark:border-amber-500/45 text-amber-950 dark:text-amber-200 shadow-xs"
+                          : "bg-slate-50 dark:bg-[#05070E] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700"
+                      }`}
+                    >
+                      {subj.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Focus Topic Chips */}
+            <div>
+              <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
+                2. Focus Topic ({activeTheorySubject.label})
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {activeTheorySubject.topics.map((topic) => {
+                  const isActive = !customTopic.trim() && selectedTopic === topic;
+                  return (
+                    <button
+                      key={topic}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTopic(topic);
+                        setCustomTopic("");
+                        resetSession();
+                      }}
+                      className={`px-3 py-1.5 rounded-md border text-xs transition cursor-pointer ${
+                        isActive
+                          ? "bg-amber-500 text-slate-950 border-amber-500 font-semibold shadow-xs"
+                          : "bg-slate-50 dark:bg-[#05070E] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700"
+                      }`}
+                    >
+                      {topic}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Custom Topic Input */}
+            <div>
+              <label
+                htmlFor="custom-topic-input"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+              >
+                Or enter a custom topic
+              </label>
+              <input
+                id="custom-topic-input"
+                type="text"
+                value={customTopic}
+                onChange={(e) => setCustomTopic(e.target.value)}
+                placeholder="e.g., Virtual Memory, Red-Black Trees, BCNF vs 3NF, TCP Handshake..."
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#05070E] px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-amber-500 dark:focus:border-amber-500/60"
+              />
+            </div>
+
+            {/* Combined Drag-and-Drop Notes Upload + Textarea */}
+            <div className="flex-1 flex flex-col min-h-[170px] gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="theory-notes-input"
+                  className="text-xs font-semibold text-slate-700 dark:text-slate-300"
+                >
+                  3. Syllabus or lecture notes (optional)
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {(uploadedFileName || theoryNotes.length > 0) && (
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                      <FileText className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                      <span className="max-w-[140px] truncate">
+                        {uploadedFileName ?? "Pasted notes"}
+                      </span>
+                      <span className="text-slate-400">•</span>
+                      <span>{theoryNotes.length.toLocaleString()} chars</span>
+                    </span>
+                  )}
+
+                  {(uploadedFileName || theoryNotes.length > 0 || notesUploadNotice) && (
+                    <button
+                      type="button"
+                      onClick={clearTheoryNotes}
+                      className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-300 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+
+                  <input
+                    ref={notesFileInputRef}
+                    type="file"
+                    accept=".pdf,.txt,.md,.csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleNotesFile(file);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isExtractingPdf}
+                    onClick={() => notesFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#05070E] hover:border-amber-400 dark:hover:border-amber-500/50 disabled:opacity-50 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition cursor-pointer"
+                  >
+                    <Upload className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                    Browse .pdf / .txt / .md / .csv
+                  </button>
+                </div>
+              </div>
+
+              {isExtractingPdf && (
+                <div className="rounded-md border border-amber-300 dark:border-amber-500/35 bg-amber-50 dark:bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                  <span className="h-3.5 w-3.5 rounded-full border-2 border-amber-500 border-t-transparent animate-spin shrink-0" />
+                  <span>Extracting text from PDF...</span>
+                </div>
+              )}
+
+              {notesUploadNotice && (
+                <div className="rounded-md border border-amber-300 dark:border-amber-500/35 bg-amber-50 dark:bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>{notesUploadNotice}</span>
+                </div>
+              )}
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingNotes(true);
+                }}
+                onDragLeave={() => setIsDraggingNotes(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingNotes(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) void handleNotesFile(file);
+                }}
+                className={`relative flex-1 flex flex-col rounded-lg border-2 border-dashed transition ${
+                  isDraggingNotes
+                    ? "border-amber-500 bg-amber-50/70 dark:bg-amber-500/10"
+                    : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#05070E]"
+                }`}
+              >
+                <textarea
+                  id="theory-notes-input"
+                  value={theoryNotes}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.length > MAX_NOTES_CHARS) {
+                      setTheoryNotes(val.slice(0, MAX_NOTES_CHARS));
+                      setNotesUploadNotice(
+                        `Capped at ${MAX_NOTES_CHARS.toLocaleString()} characters for fast grading.`
+                      );
+                    } else {
+                      setTheoryNotes(val);
+                    }
+                  }}
+                  placeholder="Drag & drop a .pdf, .txt, .md, or .csv file here — or paste short lecture notes / syllabus bullets..."
+                  className="flex-1 w-full bg-transparent px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-none"
+                />
+              </div>
+            </div>
+
+            {phase === "idle" && (
+              <div className="pt-1 flex items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800/80">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  Ready:{" "}
+                  <strong className="font-medium text-slate-800 dark:text-slate-200">
+                    {activeTheoryTopic || "Custom Notes"}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void startViva()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs sm:text-sm transition cursor-pointer shadow-xs"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  Start Theory Viva
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+        )}
 
         {/* 3. Examiner Console (Right) */}
         <section className="lg:col-span-5 min-h-0 flex flex-col rounded-lg border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0A0F1C] overflow-hidden shadow-sm dark:shadow-2xl transition-colors">
@@ -912,14 +1320,31 @@ export default function App() {
                   <Play className="w-5 h-5" />
                 </div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-white mb-1.5">
-                  {sessionLength}-question {LANGUAGE_LABELS[language]} oral defense
+                  {sessionLength}-question{" "}
+                  {mode === "theory" ? "Theory" : LANGUAGE_LABELS[language]} oral defense
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-400 max-w-xs mb-5 leading-relaxed">
-                  The examiner locks onto one line at a time with a 30-second clock in{" "}
-                  <span className="text-slate-900 dark:text-slate-200 font-medium">
-                    {difficulty === "strict" ? "Strict" : "Easy"}
-                  </span>{" "}
-                  mode.
+                  {mode === "theory" ? (
+                    <>
+                      The examiner tests{" "}
+                      <span className="text-slate-900 dark:text-slate-200 font-medium">
+                        {activeTheoryTopic || "your lecture notes"}
+                      </span>{" "}
+                      with a 30-second clock in{" "}
+                      <span className="text-slate-900 dark:text-slate-200 font-medium">
+                        {difficulty === "strict" ? "Strict" : "Easy"}
+                      </span>{" "}
+                      mode.
+                    </>
+                  ) : (
+                    <>
+                      The examiner locks onto one line at a time with a 30-second clock in{" "}
+                      <span className="text-slate-900 dark:text-slate-200 font-medium">
+                        {difficulty === "strict" ? "Strict" : "Easy"}
+                      </span>{" "}
+                      mode.
+                    </>
+                  )}
                 </p>
 
                 {/* Language Mismatch Warning Banner */}
@@ -988,11 +1413,17 @@ export default function App() {
                     <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
                       Examiner prompt
                     </span>
-                    {activeLine !== null && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
-                        <Lock className="w-2.5 h-2.5" />
-                        Line {activeLine}
+                    {mode === "theory" ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
+                        {activeTheoryTopic || "Theory"}
                       </span>
+                    ) : (
+                      activeLine !== null && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
+                          <Lock className="w-2.5 h-2.5" />
+                          Line {activeLine}
+                        </span>
+                      )
                     )}
                   </div>
                   <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed">
@@ -1236,7 +1667,10 @@ export default function App() {
                     Session Scorecard
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {LANGUAGE_LABELS[language]} • {difficulty === "strict" ? "Strict" : "Easy"} mode
+                    {mode === "theory"
+                      ? activeTheoryTopic || "Theory Viva"
+                      : LANGUAGE_LABELS[language]}{" "}
+                    • {difficulty === "strict" ? "Strict" : "Easy"} mode
                   </p>
                 </div>
               </div>
@@ -1289,7 +1723,7 @@ export default function App() {
                             Q{idx + 1}
                           </span>
                           <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 font-mono text-[11px]">
-                            Line {turn.line}
+                            {mode === "theory" ? "Theory" : `Line ${turn.line}`}
                           </span>
                           <span className="text-slate-700 dark:text-slate-300 truncate">
                             {turn.verdict}
@@ -1327,7 +1761,11 @@ export default function App() {
               {/* Weakest Concept Takeaway */}
               <div className="rounded-lg border border-amber-300 dark:border-amber-500/25 border-l-[3px] border-l-amber-500 dark:border-l-amber-400 bg-amber-50 dark:bg-amber-500/5 p-3.5">
                 <div className="text-xs font-semibold text-amber-800 dark:text-amber-300 mb-1">
-                  Weakest concept (Line {scorecardSummary.weakestTurn?.line ?? 1})
+                  Weakest concept (
+                  {mode === "theory"
+                    ? `Q${history.indexOf(scorecardSummary.weakestTurn) + 1}`
+                    : `Line ${scorecardSummary.weakestTurn?.line ?? 1}`}
+                  )
                 </div>
                 <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
                   {scorecardSummary.topTakeaway}
