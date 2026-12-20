@@ -152,16 +152,17 @@ async function handleQuestion(
   language: VivaLanguage,
   difficulty: VivaDifficulty,
   history: VivaHistoryTurn[]
-): Promise<VivaQuestionResponse> {
+): Promise<VivaQuestionResponse & { mismatch?: string }> {
   const { numbered, totalLines } = numberCodeLines(code);
   const langLabel = normalizeLanguage(language);
 
   const systemPrompt = [
     `You are VivaGuard, a timed ${langLabel} oral code-defense examiner.`,
     getDifficultyInstruction(difficulty),
-    `Pick one meaningful non-empty line between 1 and ${totalLines} and ask one concise oral question (max 2 sentences) grounded in that exact line.`,
+    `First check if the submitted code is clearly written in a different language than ${langLabel}. If so, do NOT pretend it is ${langLabel}; instead respond ONLY with: {"mismatch": "This code appears to be <DetectedLanguage>, not ${langLabel}."}`,
+    `Otherwise, pick one meaningful non-empty line between 1 and ${totalLines} and ask one concise oral question (max 2 sentences) grounded in that exact line.`,
     `Avoid repeating lines or questions already covered in recent history.`,
-    `Respond ONLY with valid JSON matching: {"question": string, "line": number}`,
+    `Respond ONLY with valid JSON matching: {"question": string, "line": number} or {"mismatch": string}`,
   ].join("\n");
 
   const userPrompt = [
@@ -169,7 +170,15 @@ async function handleQuestion(
     `\nNumbered ${langLabel} code (1..${totalLines}):\n${numbered}`,
   ].join("\n");
 
-  const parsed = await runLlamaJson<Partial<VivaQuestionResponse>>(env, systemPrompt, userPrompt);
+  const parsed = await runLlamaJson<Partial<VivaQuestionResponse> & { mismatch?: string }>(
+    env,
+    systemPrompt,
+    userPrompt
+  );
+
+  if (typeof parsed?.mismatch === "string" && parsed.mismatch.trim().length > 0) {
+    return { question: "", line: 1, mismatch: parsed.mismatch.trim() };
+  }
 
   const fallbackLine = Math.min(totalLines, Math.max(1, Math.ceil(totalLines / 2)));
   const question =
@@ -289,7 +298,10 @@ export default {
       if (body.action === "question") {
         try {
           const response = await handleQuestion(env, body.code, language, difficulty, history);
-          return jsonResponse(response, 200);
+          if (response.mismatch) {
+            return jsonResponse({ error: response.mismatch, mismatch: response.mismatch }, 400);
+          }
+          return jsonResponse({ question: response.question, line: response.line }, 200);
         } catch (err) {
           const message = err instanceof Error ? err.message : "Failed to generate question.";
           return jsonResponse({ error: message }, 500);
