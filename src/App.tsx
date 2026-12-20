@@ -21,6 +21,8 @@ import {
 } from "lucide-react";
 import { LANGUAGE_LABELS, PRESET_SNIPPETS } from "./shared/snippets";
 import { detectLanguageMismatch } from "./shared/detectLanguage";
+import { CODE_THEMES, CODE_THEME_LIST, type CodeThemeId } from "./shared/codeThemes";
+import { tokenizeCodeLines, type SyntaxTokenType } from "./shared/syntaxHighlighter";
 import type {
   VivaDifficulty,
   VivaGradeResponse,
@@ -31,6 +33,7 @@ import type {
 
 const ROUND_SECONDS = 30;
 const THEME_STORAGE_KEY = "vivaguard-theme";
+const CODE_THEME_STORAGE_KEY = "vivaguard-code-theme";
 const LANGUAGES: VivaLanguage[] = ["c", "python", "java", "sql"];
 
 type VivaPhase = "idle" | "loading_question" | "answering" | "grading" | "graded";
@@ -89,10 +92,25 @@ function getInitialTheme(): ThemeMode {
   }
 }
 
+function getInitialCodeTheme(appTheme: ThemeMode): CodeThemeId {
+  const fallback: CodeThemeId = appTheme === "light" ? "github-light" : "dark-plus";
+  if (typeof window === "undefined") return fallback;
+  try {
+    const saved = window.localStorage.getItem(CODE_THEME_STORAGE_KEY);
+    if (saved && saved in CODE_THEMES) {
+      return saved as CodeThemeId;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
   const defaultSnippet = PRESET_SNIPPETS[0];
 
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [codeTheme, setCodeTheme] = useState<CodeThemeId>(() => getInitialCodeTheme(getInitialTheme()));
   const [language, setLanguage] = useState<VivaLanguage>(defaultSnippet.language);
   const [selectedSnippetId, setSelectedSnippetId] = useState<string>(defaultSnippet.id);
   const [code, setCode] = useState<string>(defaultSnippet.code);
@@ -131,8 +149,29 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CODE_THEME_STORAGE_KEY, codeTheme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [codeTheme]);
+
   const toggleTheme = () => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+    const nextTheme: ThemeMode = theme === "dark" ? "light" : "dark";
+    setTheme(nextTheme);
+    if (nextTheme === "light") {
+      setCodeTheme("github-light");
+    } else if (codeTheme === "github-light") {
+      setCodeTheme("dark-plus");
+    }
+  };
+
+  const activeCodeTheme = CODE_THEMES[codeTheme];
+
+  const getTokenColor = (type: SyntaxTokenType): string => {
+    if (type === "plain") return activeCodeTheme.textColor;
+    return activeCodeTheme.tokens[type];
   };
 
   const languageSnippets = useMemo(
@@ -141,6 +180,11 @@ export default function App() {
   );
 
   const codeLines = useMemo(() => code.replace(/\r\n/g, "\n").split("\n"), [code]);
+
+  const highlightedLines = useMemo(
+    () => tokenizeCodeLines(codeLines, language),
+    [codeLines, language]
+  );
 
   const detectedMismatch = useMemo(
     () => detectLanguageMismatch(code, language),
@@ -637,31 +681,59 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {languageSnippets.map((snippet) => (
-                <button
-                  key={snippet.id}
-                  type="button"
-                  onClick={() => handleSnippetSelect(snippet.id)}
-                  className={`px-2.5 py-1 rounded text-xs transition cursor-pointer ${
-                    selectedSnippetId === snippet.id
-                      ? "bg-amber-100 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 border border-amber-400/70 dark:border-amber-500/40 font-medium shadow-xs dark:shadow-[0_0_12px_-4px_rgba(245,158,11,0.5)]"
-                      : "bg-white dark:bg-[#05070E] text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:text-slate-900 dark:hover:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700"
-                  }`}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {languageSnippets.map((snippet) => (
+                  <button
+                    key={snippet.id}
+                    type="button"
+                    onClick={() => handleSnippetSelect(snippet.id)}
+                    className={`px-2.5 py-1 rounded text-xs transition cursor-pointer ${
+                      selectedSnippetId === snippet.id
+                        ? "bg-amber-100 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 border border-amber-400/70 dark:border-amber-500/40 font-medium shadow-xs dark:shadow-[0_0_12px_-4px_rgba(245,158,11,0.5)]"
+                        : "bg-white dark:bg-[#05070E] text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:text-slate-900 dark:hover:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700"
+                    }`}
+                  >
+                    {snippet.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="hidden sm:block h-4 w-px bg-slate-200 dark:bg-slate-800" />
+
+              {/* Code Theme Selector */}
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="hidden md:inline font-medium">Code Theme</span>
+                <select
+                  aria-label="Code Theme"
+                  value={codeTheme}
+                  onChange={(e) => setCodeTheme(e.target.value as CodeThemeId)}
+                  className="px-2 py-1 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#05070E] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500/60 cursor-pointer"
                 >
-                  {snippet.label}
-                </button>
-              ))}
+                  {CODE_THEME_LIST.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
           </div>
 
-          {/* Line-Numbered Code Editor */}
-          <div className="relative flex-1 min-h-0 flex bg-white dark:bg-[#070B14] font-mono text-[13px] leading-6 overflow-hidden transition-colors">
+          {/* Line-Numbered Code Editor (Scoped VS Code Theme + Syntax Highlighting) */}
+          <div
+            className="relative flex-1 min-h-0 flex font-mono text-[13px] leading-6 overflow-hidden transition-colors"
+            style={{ backgroundColor: activeCodeTheme.editorBg }}
+          >
             {/* Contrast Gutter */}
             <div
               ref={gutterRef}
               aria-hidden="true"
-              className="w-12 shrink-0 select-none py-4 bg-slate-50 dark:bg-[#04070D] border-r border-slate-200 dark:border-slate-800/90 text-right overflow-hidden"
+              className="w-12 shrink-0 select-none py-4 border-r text-right overflow-hidden transition-colors"
+              style={{
+                backgroundColor: activeCodeTheme.gutterBg,
+                borderRightColor: activeCodeTheme.gutterBorder,
+              }}
             >
               {codeLines.map((_, idx) => {
                 const lineNum = idx + 1;
@@ -670,10 +742,17 @@ export default function App() {
                   <div
                     key={lineNum}
                     className={`pr-3 h-6 text-xs leading-6 tabular-nums transition-colors ${
-                      isActive
-                        ? "bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-bold border-l-[3px] border-amber-500 dark:border-amber-400 shadow-[inset_3px_0_12px_-2px_rgba(245,158,11,0.4)] dark:shadow-[inset_3px_0_12px_-2px_rgba(251,191,36,0.65)]"
-                        : "text-slate-400 dark:text-slate-600/80"
+                      isActive ? "font-bold border-l-[3px]" : ""
                     }`}
+                    style={
+                      isActive
+                        ? {
+                            backgroundColor: activeCodeTheme.activeGutterBg,
+                            color: activeCodeTheme.activeGutterColor,
+                            borderLeftColor: activeCodeTheme.activeAccentColor,
+                          }
+                        : { color: activeCodeTheme.lineNumberColor }
+                    }
                   >
                     {lineNum}
                   </div>
@@ -681,27 +760,54 @@ export default function App() {
               })}
             </div>
 
-            {/* Code + Left-Accent Glow + Floating "Line N Locked" Tag */}
+            {/* Code + Syntax Highlighting + Rainbow Brackets + Floating "Line N Locked" Tag */}
             <div className="relative flex-1 min-w-0 overflow-hidden">
               <div
                 ref={backdropRef}
                 aria-hidden="true"
                 className="absolute inset-0 py-4 pointer-events-none overflow-hidden whitespace-pre"
               >
-                {codeLines.map((_, idx) => {
+                {codeLines.map((lineText, idx) => {
                   const lineNum = idx + 1;
                   const isActive = activeLine === lineNum;
+                  const tokens = highlightedLines[idx] ?? [];
                   return (
                     <div
                       key={lineNum}
-                      className={`h-6 px-4 flex items-center justify-end transition-colors ${
-                        isActive
-                          ? "bg-amber-100/70 dark:bg-amber-500/12 border-l-[3px] border-amber-500 dark:border-amber-400 shadow-[inset_5px_0_14px_-3px_rgba(245,158,11,0.3)] dark:shadow-[inset_5px_0_18px_-3px_rgba(251,191,36,0.5)]"
-                          : ""
+                      className={`relative h-6 px-4 leading-6 transition-colors ${
+                        isActive ? "border-l-[3px]" : ""
                       }`}
+                      style={
+                        isActive
+                          ? {
+                              backgroundColor: activeCodeTheme.activeLineBg,
+                              borderLeftColor: activeCodeTheme.activeAccentColor,
+                            }
+                          : undefined
+                      }
                     >
+                      {tokens.length > 0 ? (
+                        tokens.map((tok, tIdx) => (
+                          <span
+                            key={tIdx}
+                            className={tok.type === "comment" ? "italic" : undefined}
+                            style={{ color: getTokenColor(tok.type) }}
+                          >
+                            {tok.text}
+                          </span>
+                        ))
+                      ) : (
+                        <span>{lineText || " "}</span>
+                      )}
                       {isActive && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 border border-amber-400/70 dark:border-amber-400/40 text-[10px] font-mono font-semibold text-amber-900 dark:text-amber-200 shadow-xs">
+                        <span
+                          className="absolute right-4 top-0.5 inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold shadow-xs"
+                          style={{
+                            backgroundColor: activeCodeTheme.lockBadgeBg,
+                            borderColor: activeCodeTheme.lockBadgeBorder,
+                            color: activeCodeTheme.lockBadgeText,
+                          }}
+                        >
                           <Lock className="w-2.5 h-2.5" />
                           Line {lineNum} Locked
                         </span>
@@ -722,7 +828,11 @@ export default function App() {
                 }}
                 onScroll={syncScroll}
                 spellCheck={false}
-                className="relative z-10 w-full h-full resize-none bg-transparent text-slate-800 dark:text-slate-100 px-4 py-4 font-mono text-[13px] leading-6 focus:outline-none whitespace-pre overflow-auto"
+                style={{
+                  color: "transparent",
+                  caretColor: activeCodeTheme.activeAccentColor,
+                }}
+                className="relative z-10 w-full h-full resize-none bg-transparent px-4 py-4 font-mono text-[13px] leading-6 focus:outline-none whitespace-pre overflow-auto selection:bg-sky-500/25"
                 aria-label="Code editor"
               />
             </div>
