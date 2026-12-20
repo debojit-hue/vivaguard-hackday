@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Code2,
+  Download,
   FileText,
   HelpCircle,
   Lock,
@@ -30,6 +31,7 @@ import { CODE_THEMES, CODE_THEME_LIST, type CodeThemeId } from "./shared/codeThe
 import { tokenizeCodeLines, type SyntaxTokenType } from "./shared/syntaxHighlighter";
 import { THEORY_SUBJECTS } from "./shared/theoryTopics";
 import { extractPdfText } from "./shared/extractPdfText";
+import { downloadVivaReportTxt } from "./shared/exportReport";
 import type {
   VivaDifficulty,
   VivaGradeResponse,
@@ -50,6 +52,7 @@ type ThemeMode = "dark" | "light";
 
 interface SessionTurn extends VivaHistoryTurn {
   missed: string[];
+  model_answer: string;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -70,12 +73,16 @@ interface SpeechRecognitionEventLike {
   };
 }
 
+interface SpeechRecognitionErrorEventLike {
+  error?: string;
+}
+
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -154,7 +161,10 @@ export default function App() {
   const speechSupported = useMemo(() => getSpeechRecognitionCtor() !== null, []);
   const [isListening, setIsListening] = useState<boolean>(false);
   const [interimTranscript, setInterimTranscript] = useState<string>("");
+  const [micError, setMicError] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const finalTranscriptRef = useRef<string>("");
+  const micStartTimerRef = useRef<number | null>(null);
 
   // Question Text-to-Speech (speechSynthesis) state
   const ttsSupported = useMemo(
@@ -244,6 +254,10 @@ export default function App() {
   }, [phase, history.length, sessionLength]);
 
   const stopListening = useCallback(() => {
+    if (micStartTimerRef.current !== null) {
+      window.clearTimeout(micStartTimerRef.current);
+      micStartTimerRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -306,64 +320,104 @@ export default function App() {
     }
   }, [activeLine]);
 
+  const startRecognitionWithLang = useCallback(
+    (langCode: "en-IN" | "en-US", seedText: string) => {
+      const Ctor = getSpeechRecognitionCtor();
+      if (!Ctor) return;
+
+      finalTranscriptRef.current = seedText.trimEnd();
+
+      const recognition = new Ctor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = langCode;
+
+      recognition.onresult = (event: SpeechRecognitionEventLike) => {
+        let newFinal = "";
+        let interimChunk = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res[0]?.transcript ?? "";
+          if (res.isFinal) {
+            newFinal += text;
+          } else {
+            interimChunk += text;
+          }
+        }
+
+        if (newFinal.trim()) {
+          const prev = finalTranscriptRef.current.trimEnd();
+          const appended = prev ? `${prev} ${newFinal.trim()}` : newFinal.trim();
+          finalTranscriptRef.current = appended;
+          setAnswer(appended);
+        }
+        setInterimTranscript(interimChunk.trim());
+      };
+
+      recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
+        const err = event?.error ?? "";
+        if (err === "aborted") {
+          return;
+        }
+        if (err === "language-not-supported" && langCode === "en-IN") {
+          recognitionRef.current = null;
+          startRecognitionWithLang("en-US", finalTranscriptRef.current);
+          return;
+        }
+
+        if (err === "not-allowed" || err === "service-not-allowed") {
+          setMicError("Microphone permission blocked. Allow mic access in browser settings.");
+        } else if (err === "no-speech") {
+          setMicError("No speech detected. Speak clearly near your mic and try again.");
+        } else if (err === "audio-capture") {
+          setMicError("No microphone found. Check your audio input device.");
+        } else if (err === "network") {
+          setMicError("Speech recognition network error. Check your connection or type your answer.");
+        } else {
+          setMicError("Voice input stopped unexpectedly. You can continue typing.");
+        }
+
+        setIsListening(false);
+        setInterimTranscript("");
+        recognitionRef.current = null;
+      };
+
+      recognition.onend = () => {
+        setIsListening(false);
+        setInterimTranscript("");
+        recognitionRef.current = null;
+      };
+
+      try {
+        recognition.start();
+        recognitionRef.current = recognition;
+        setIsListening(true);
+        setMicError(null);
+      } catch {
+        setMicError("Could not start microphone. Try again or type your answer.");
+        setIsListening(false);
+        setInterimTranscript("");
+        recognitionRef.current = null;
+      }
+    },
+    []
+  );
+
   const toggleListening = () => {
     if (!speechSupported || phase !== "answering") return;
-    if (isListening) {
+    if (isListening || micStartTimerRef.current !== null) {
       stopListening();
       return;
     }
 
+    setMicError(null);
     stopSpeaking();
 
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) return;
-
-    const recognition = new Ctor();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-
-    recognition.onresult = (event: SpeechRecognitionEventLike) => {
-      let finalChunk = "";
-      let interimChunk = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const res = event.results[i];
-        const text = res[0]?.transcript ?? "";
-        if (res.isFinal) {
-          finalChunk += text;
-        } else {
-          interimChunk += text;
-        }
-      }
-      if (finalChunk.trim()) {
-        setAnswer((prev) => {
-          const trimmedPrev = prev.trimEnd();
-          const trimmedChunk = finalChunk.trim();
-          return trimmedPrev ? `${trimmedPrev} ${trimmedChunk}` : trimmedChunk;
-        });
-      }
-      setInterimTranscript(interimChunk.trim());
-    };
-
-    recognition.onerror = () => {
-      setIsListening(false);
-      setInterimTranscript("");
-    };
-
-    recognition.onend = () => {
-      setIsListening(false);
-      setInterimTranscript("");
-      recognitionRef.current = null;
-    };
-
-    try {
-      recognition.start();
-      recognitionRef.current = recognition;
-      setIsListening(true);
-    } catch {
-      setIsListening(false);
-      setInterimTranscript("");
-    }
+    const seed = answer;
+    micStartTimerRef.current = window.setTimeout(() => {
+      micStartTimerRef.current = null;
+      startRecognitionWithLang("en-IN", seed);
+    }, 150);
   };
 
   const syncScroll = () => {
@@ -387,6 +441,8 @@ export default function App() {
     setSecondsLeft(ROUND_SECONDS);
     setTimedOutThisRound(false);
     setAnswer("");
+    finalTranscriptRef.current = "";
+    setMicError(null);
     setGradeResult(null);
     setHistory([]);
     setShowScorecard(false);
@@ -563,12 +619,15 @@ export default function App() {
       if (phase !== "answering" || (mode === "code" && activeLine === null)) return;
       stopListening();
       stopSpeaking();
+      setMicError(null);
       setTimedOutThisRound(isTimeout);
       const finalAnswer = (overrideAnswer ?? answer).trim() || "No answer provided before timeout.";
       setErrorMsg(null);
       setPhase("grading");
 
-      const apiHistory: VivaHistoryTurn[] = history.map(({ missed: _m, ...rest }) => rest);
+      const apiHistory: VivaHistoryTurn[] = history.map(
+        ({ missed: _m, model_answer: _ma, ...rest }) => rest
+      );
 
       try {
         const payload =
@@ -621,6 +680,7 @@ export default function App() {
             score: clampedScore,
             verdict: normalized.verdict,
             missed: normalized.missed ?? [],
+            model_answer: normalized.model_answer,
           },
         ];
 
@@ -666,6 +726,8 @@ export default function App() {
     setCurrentQuestion(gradeResult.next_question);
     setActiveLine(mode === "theory" ? null : gradeResult.next_line);
     setAnswer("");
+    finalTranscriptRef.current = "";
+    setMicError(null);
     setGradeResult(null);
     setTimedOutThisRound(false);
     setSecondsLeft(ROUND_SECONDS);
@@ -1526,7 +1588,10 @@ export default function App() {
                     <div className="relative">
                       <textarea
                         value={answer}
-                        onChange={(e) => setAnswer(e.target.value)}
+                        onChange={(e) => {
+                          setAnswer(e.target.value);
+                          finalTranscriptRef.current = e.target.value;
+                        }}
                         onKeyDown={(e) => {
                           if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                             e.preventDefault();
@@ -1581,12 +1646,19 @@ export default function App() {
                     {isListening && (
                       <div className="flex items-center gap-2 px-3 py-1.5 rounded-md bg-rose-50 dark:bg-rose-500/10 border border-rose-300 dark:border-rose-500/35 text-xs text-rose-800 dark:text-rose-200">
                         <span className="h-2 w-2 rounded-full bg-rose-500 dark:bg-rose-400 animate-ping" />
-                        <span className="font-medium">Listening...</span>
+                        <span className="font-medium">Listening (en-IN)...</span>
                         {interimTranscript && (
                           <span className="text-rose-700/80 dark:text-rose-300/80 truncate italic">
                             “{interimTranscript}”
                           </span>
                         )}
+                      </div>
+                    )}
+
+                    {micError && (
+                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-md bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/35 text-xs text-amber-900 dark:text-amber-200">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>{micError}</span>
                       </div>
                     )}
 
@@ -1669,16 +1741,39 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div
-                        className={`px-3.5 py-1.5 rounded-lg font-mono tabular-nums text-xl font-bold border shrink-0 ${
-                          gradeResult.score >= 7
-                            ? "bg-emerald-100 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/35"
-                            : gradeResult.score >= 4
-                            ? "bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-500/35"
-                            : "bg-rose-100 dark:bg-rose-500/15 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-500/35"
-                        }`}
-                      >
-                        {gradeResult.score}/10
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const latest = history[history.length - 1];
+                            if (!latest) return;
+                            downloadVivaReportTxt({
+                              mode,
+                              subjectOrLanguage:
+                                mode === "theory"
+                                  ? activeTheoryTopic || "Theory Viva"
+                                  : LANGUAGE_LABELS[language],
+                              difficulty,
+                              turns: [latest],
+                            });
+                          }}
+                          title="Export this Q&A (.txt)"
+                          aria-label="Export this Q&A (.txt)"
+                          className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-amber-400 dark:hover:border-amber-500/50 text-slate-600 dark:text-slate-300 transition cursor-pointer"
+                        >
+                          <Download className="w-4 h-4" />
+                        </button>
+                        <div
+                          className={`px-3.5 py-1.5 rounded-lg font-mono tabular-nums text-xl font-bold border ${
+                            gradeResult.score >= 7
+                              ? "bg-emerald-100 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/35"
+                              : gradeResult.score >= 4
+                              ? "bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-500/35"
+                              : "bg-rose-100 dark:bg-rose-500/15 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-500/35"
+                          }`}
+                        >
+                          {gradeResult.score}/10
+                        </div>
                       </div>
                     </div>
 
@@ -1861,7 +1956,7 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
                   type="button"
                   onClick={resetSession}
@@ -1869,6 +1964,25 @@ export default function App() {
                 >
                   <RotateCcw className="w-4 h-4" />
                   Run Another Viva
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadVivaReportTxt({
+                      mode,
+                      subjectOrLanguage:
+                        mode === "theory"
+                          ? activeTheoryTopic || "Theory Viva"
+                          : LANGUAGE_LABELS[language],
+                      difficulty,
+                      turns: history,
+                      overallLabel: scorecardSummary.status,
+                    })
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-medium transition cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  Export .txt
                 </button>
                 <button
                   type="button"
