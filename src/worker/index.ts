@@ -1,0 +1,317 @@
+import type {
+  VivaDifficulty,
+  VivaGradeRequest,
+  VivaGradeResponse,
+  VivaHistoryTurn,
+  VivaLanguage,
+  VivaQuestionResponse,
+  VivaRequest,
+} from "../shared/viva";
+
+export interface Env {
+  ASSETS: Fetcher;
+  AI: {
+    run: (
+      model: string,
+      input: {
+        messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+        temperature?: number;
+        max_tokens?: number;
+      }
+    ) => Promise<{ response?: unknown } | string>;
+  };
+}
+
+const MODEL_ID = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const MAX_HISTORY_TURNS = 4;
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function numberCodeLines(code: string): { numbered: string; totalLines: number } {
+  const lines = code.replace(/\r\n/g, "\n").split("\n");
+  const numbered = lines.map((line, idx) => `${idx + 1}: ${line}`).join("\n");
+  return { numbered, totalLines: Math.max(1, lines.length) };
+}
+
+function trimHistory(history?: VivaHistoryTurn[]): VivaHistoryTurn[] {
+  if (!Array.isArray(history)) return [];
+  return history.slice(-MAX_HISTORY_TURNS).map((turn) => ({
+    question: String(turn.question ?? "").slice(0, 300),
+    line: Number(turn.line) || 1,
+    answer: String(turn.answer ?? "").slice(0, 300),
+    score: Number(turn.score) || 0,
+    verdict: String(turn.verdict ?? "").slice(0, 120),
+  }));
+}
+
+function formatHistoryBlock(history: VivaHistoryTurn[]): string {
+  if (history.length === 0) return "None yet.";
+  return history
+    .map(
+      (h, i) =>
+        `Turn ${i + 1} (Line ${h.line}): Q: ${h.question} | Student: ${h.answer} | Score: ${h.score}/10 (${h.verdict})`
+    )
+    .join("\n");
+}
+
+function stripMarkdownAndParseJson<T>(raw: string): T | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const withoutFences = raw
+    .replace(/```(?:json)?\s*/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const firstBrace = withoutFences.indexOf("{");
+  const lastBrace = withoutFences.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    return null;
+  }
+
+  const candidate = withoutFences.slice(firstBrace, lastBrace + 1);
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function runLlamaJson<T>(
+  env: Env,
+  systemPrompt: string,
+  userPrompt: string
+): Promise<T | null> {
+  const aiResult = await env.AI.run(MODEL_ID, {
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userPrompt },
+    ],
+    temperature: 0.25,
+    max_tokens: 512,
+  });
+
+  if (typeof aiResult === "object" && aiResult !== null && "response" in aiResult) {
+    const resp = aiResult.response;
+    if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
+      return resp as T;
+    }
+    const text = typeof resp === "string" ? resp : JSON.stringify(resp ?? aiResult);
+    return stripMarkdownAndParseJson<T>(text);
+  }
+
+  const text = typeof aiResult === "string" ? aiResult : JSON.stringify(aiResult ?? "");
+  return stripMarkdownAndParseJson<T>(text);
+}
+
+function getDifficultyInstruction(difficulty: VivaDifficulty): string {
+  if (difficulty === "easy") {
+    return "Mode: EASY. Ask clear, foundational oral-defense questions about what a specific line does or why it is written that way. Grade encouragingly while still noting any key missing concepts.";
+  }
+  return "Mode: STRICT. Act as an adversarial oral-defense examiner. Probe subtle edge cases, undefined behavior, memory/pointer safety, time/space complexity, concurrency, or SQL semantics on a specific line. Grade rigorously.";
+}
+
+function normalizeLanguage(lang?: VivaLanguage): string {
+  switch (lang) {
+    case "python":
+      return "Python";
+    case "sql":
+      return "SQL";
+    case "java":
+      return "Java";
+    default:
+      return "C";
+  }
+}
+
+async function handleQuestion(
+  env: Env,
+  code: string,
+  language: VivaLanguage,
+  difficulty: VivaDifficulty,
+  history: VivaHistoryTurn[]
+): Promise<VivaQuestionResponse> {
+  const { numbered, totalLines } = numberCodeLines(code);
+  const langLabel = normalizeLanguage(language);
+
+  const systemPrompt = [
+    `You are VivaGuard, a timed ${langLabel} oral code-defense examiner.`,
+    getDifficultyInstruction(difficulty),
+    `Pick one meaningful non-empty line between 1 and ${totalLines} and ask one concise oral question (max 2 sentences) grounded in that exact line.`,
+    `Avoid repeating lines or questions already covered in recent history.`,
+    `Respond ONLY with valid JSON matching: {"question": string, "line": number}`,
+  ].join("\n");
+
+  const userPrompt = [
+    `Recent history:\n${formatHistoryBlock(history)}`,
+    `\nNumbered ${langLabel} code (1..${totalLines}):\n${numbered}`,
+  ].join("\n");
+
+  const parsed = await runLlamaJson<Partial<VivaQuestionResponse>>(env, systemPrompt, userPrompt);
+
+  const fallbackLine = Math.min(totalLines, Math.max(1, Math.ceil(totalLines / 2)));
+  const question =
+    typeof parsed?.question === "string" && parsed.question.trim().length > 0
+      ? parsed.question.trim()
+      : `Explain the purpose and behavior of line ${fallbackLine} in this ${langLabel} snippet.`;
+  const line = clampNumber(parsed?.line, 1, totalLines, fallbackLine);
+
+  return { question, line };
+}
+
+async function handleGrade(
+  env: Env,
+  req: VivaGradeRequest,
+  language: VivaLanguage,
+  difficulty: VivaDifficulty,
+  history: VivaHistoryTurn[]
+): Promise<VivaGradeResponse> {
+  const { numbered, totalLines } = numberCodeLines(req.code);
+  const langLabel = normalizeLanguage(language);
+  const askedLine = clampNumber(req.line, 1, totalLines, 1);
+  const studentAnswer = req.answer.trim() || "I don't know.";
+
+  const systemPrompt = [
+    `You are VivaGuard, a timed ${langLabel} oral code-defense examiner grading a student's spoken/typed answer.`,
+    getDifficultyInstruction(difficulty),
+    `Evaluate the student's answer strictly against the code and the asked line (${askedLine}).`,
+    `If the student says "I don't know" or gives an empty/irrelevant answer, score 0-2 and explain clearly.`,
+    `Also generate the next follow-up question on a different line between 1 and ${totalLines}.`,
+    `Respond ONLY with valid JSON matching:`,
+    `{"score": number (integer 0-10), "verdict": string (2-5 words), "missed": string[] (1-3 concise bullet points), "model_answer": string (exactly 2 concise sentences), "next_question": string, "next_line": number (integer 1..${totalLines})}`,
+  ].join("\n");
+
+  const userPrompt = [
+    `Recent history:\n${formatHistoryBlock(history)}`,
+    `\nNumbered ${langLabel} code (1..${totalLines}):\n${numbered}`,
+    `\nAsked line: ${askedLine}`,
+    `Question: ${req.question}`,
+    `Student answer: ${studentAnswer}`,
+  ].join("\n");
+
+  const parsed = await runLlamaJson<Partial<VivaGradeResponse>>(env, systemPrompt, userPrompt);
+
+  const score = clampNumber(parsed?.score, 0, 10, studentAnswer.toLowerCase().includes("don't know") ? 0 : 5);
+  const verdict =
+    typeof parsed?.verdict === "string" && parsed.verdict.trim().length > 0
+      ? parsed.verdict.trim()
+      : score >= 7
+      ? "Solid defense"
+      : score >= 4
+      ? "Partial understanding"
+      : "Needs review";
+
+  const missed = Array.isArray(parsed?.missed)
+    ? parsed.missed
+        .map((item) => String(item).trim())
+        .filter(Boolean)
+        .slice(0, 4)
+    : ["Review the exact semantics and edge cases on the highlighted line."];
+
+  const model_answer =
+    typeof parsed?.model_answer === "string" && parsed.model_answer.trim().length > 0
+      ? parsed.model_answer.trim()
+      : `Line ${askedLine} directly controls the execution state of this ${langLabel} routine. A strong defense explains both its immediate effect and what edge cases it guards against.`;
+
+  const fallbackNextLine = askedLine < totalLines ? askedLine + 1 : 1;
+  const next_line = clampNumber(parsed?.next_line, 1, totalLines, fallbackNextLine);
+  const next_question =
+    typeof parsed?.next_question === "string" && parsed.next_question.trim().length > 0
+      ? parsed.next_question.trim()
+      : `Walk through what happens on line ${next_line} and what could go wrong if inputs are unexpected.`;
+
+  return {
+    score,
+    verdict,
+    missed,
+    model_answer,
+    next_question,
+    next_line,
+  };
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/api/viva") {
+      if (request.method !== "POST") {
+        return jsonResponse({ error: "Method not allowed. Use POST." }, 405);
+      }
+
+      let body: Partial<VivaRequest>;
+      try {
+        body = (await request.json()) as Partial<VivaRequest>;
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body." }, 400);
+      }
+
+      if (!body || typeof body.code !== "string" || body.code.trim().length === 0) {
+        return jsonResponse({ error: "Field 'code' must be a non-empty string." }, 400);
+      }
+
+      const language: VivaLanguage =
+        body.language === "python" || body.language === "sql" || body.language === "java"
+          ? body.language
+          : "c";
+      const difficulty: VivaDifficulty = body.difficulty === "easy" ? "easy" : "strict";
+      const history = trimHistory(body.history);
+
+      if (body.action === "question") {
+        try {
+          const response = await handleQuestion(env, body.code, language, difficulty, history);
+          return jsonResponse(response, 200);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Failed to generate question.";
+          return jsonResponse({ error: message }, 500);
+        }
+      }
+
+      if (body.action === "grade") {
+        if (typeof body.question !== "string" || body.question.trim().length === 0) {
+          return jsonResponse({ error: "Field 'question' is required for action 'grade'." }, 400);
+        }
+        if (typeof body.answer !== "string") {
+          return jsonResponse({ error: "Field 'answer' must be a string for action 'grade'." }, 400);
+        }
+
+        const gradeReq: VivaGradeRequest = {
+          action: "grade",
+          code: body.code,
+          language,
+          difficulty,
+          question: body.question,
+          line: typeof body.line === "number" ? body.line : 1,
+          answer: body.answer,
+          history,
+        };
+
+        try {
+          const response = await handleGrade(env, gradeReq, language, difficulty, history);
+          return jsonResponse(response, 200);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Failed to grade answer.";
+          return jsonResponse({ error: message }, 500);
+        }
+      }
+
+      return jsonResponse({ error: "Invalid action. Expected 'question' or 'grade'." }, 400);
+    }
+
+    return env.ASSETS.fetch(request);
+  },
+};
