@@ -20,6 +20,8 @@ import {
   Sun,
   Trophy,
   Upload,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { LANGUAGE_LABELS, PRESET_SNIPPETS } from "./shared/snippets";
@@ -37,7 +39,7 @@ import type {
   VivaQuestionResponse,
 } from "./shared/viva";
 
-const ROUND_SECONDS = 30;
+const ROUND_SECONDS = 60;
 const MAX_NOTES_CHARS = 12000;
 const THEME_STORAGE_KEY = "vivaguard-theme";
 const CODE_THEME_STORAGE_KEY = "vivaguard-code-theme";
@@ -154,6 +156,17 @@ export default function App() {
   const [interimTranscript, setInterimTranscript] = useState<string>("");
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
+  // Question Text-to-Speech (speechSynthesis) state
+  const ttsSupported = useMemo(
+    () =>
+      typeof window !== "undefined" &&
+      "speechSynthesis" in window &&
+      typeof SpeechSynthesisUtterance !== "undefined",
+    []
+  );
+  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [autoReadQuestions, setAutoReadQuestions] = useState<boolean>(false);
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
@@ -243,11 +256,39 @@ export default function App() {
     setInterimTranscript("");
   }, []);
 
+  const stopSpeaking = useCallback(() => {
+    if (ttsSupported) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+  }, [ttsSupported]);
+
+  const speakQuestion = useCallback(
+    (text: string) => {
+      if (!ttsSupported || !text.trim()) return;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1;
+      utterance.onstart = () => setIsSpeaking(true);
+      utterance.onend = () => setIsSpeaking(false);
+      utterance.onerror = () => setIsSpeaking(false);
+      window.speechSynthesis.speak(utterance);
+    },
+    [ttsSupported]
+  );
+
   useEffect(() => {
     return () => {
       stopListening();
+      stopSpeaking();
     };
-  }, [stopListening]);
+  }, [stopListening, stopSpeaking]);
+
+  useEffect(() => {
+    if (autoReadQuestions && phase === "answering" && currentQuestion) {
+      speakQuestion(currentQuestion);
+    }
+  }, [autoReadQuestions, phase, currentQuestion, speakQuestion]);
 
   // Keep targeted line visible inside code editor
   useEffect(() => {
@@ -271,6 +312,8 @@ export default function App() {
       stopListening();
       return;
     }
+
+    stopSpeaking();
 
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return;
@@ -337,6 +380,7 @@ export default function App() {
 
   function resetSession() {
     stopListening();
+    stopSpeaking();
     setPhase("idle");
     setCurrentQuestion("");
     setActiveLine(null);
@@ -518,6 +562,7 @@ export default function App() {
     async (overrideAnswer?: string, isTimeout = false) => {
       if (phase !== "answering" || (mode === "code" && activeLine === null)) return;
       stopListening();
+      stopSpeaking();
       setTimedOutThisRound(isTimeout);
       const finalAnswer = (overrideAnswer ?? answer).trim() || "No answer provided before timeout.";
       setErrorMsg(null);
@@ -648,9 +693,9 @@ export default function App() {
   const timerStage =
     phase !== "answering"
       ? "idle"
-      : secondsLeft > 15
+      : secondsLeft > 25
       ? "safe"
-      : secondsLeft > 5
+      : secondsLeft > 10
       ? "warn"
       : "urgent";
 
@@ -1255,6 +1300,21 @@ export default function App() {
               <span className="text-sm font-semibold text-slate-900 dark:text-white">
                 Examiner Console
               </span>
+              {ttsSupported && (
+                <button
+                  type="button"
+                  onClick={() => setAutoReadQuestions((prev) => !prev)}
+                  title="Automatically read new questions aloud"
+                  className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border transition cursor-pointer ${
+                    autoReadQuestions
+                      ? "bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-500/35"
+                      : "bg-white dark:bg-[#05070E] text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-800 hover:text-slate-900 dark:hover:text-slate-200"
+                  }`}
+                >
+                  <Volume2 className="w-3 h-3" />
+                  <span>Auto-read</span>
+                </button>
+              )}
               {history.length > 0 && (
                 <button
                   type="button"
@@ -1285,7 +1345,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Smooth 30s Horizontal Timer Bar */}
+          {/* Smooth 60s Horizontal Timer Bar */}
           <div className="shrink-0 h-1.5 w-full bg-slate-100 dark:bg-[#05070E] border-b border-slate-200 dark:border-slate-800/80 overflow-hidden">
             <div
               className={`h-full transition-[width,background-color] duration-500 ease-linear ${
@@ -1330,7 +1390,7 @@ export default function App() {
                       <span className="text-slate-900 dark:text-slate-200 font-medium">
                         {activeTheoryTopic || "your lecture notes"}
                       </span>{" "}
-                      with a 30-second clock in{" "}
+                      with a 60-second clock in{" "}
                       <span className="text-slate-900 dark:text-slate-200 font-medium">
                         {difficulty === "strict" ? "Strict" : "Easy"}
                       </span>{" "}
@@ -1338,7 +1398,7 @@ export default function App() {
                     </>
                   ) : (
                     <>
-                      The examiner locks onto one line at a time with a 30-second clock in{" "}
+                      The examiner locks onto one line at a time with a 60-second clock in{" "}
                       <span className="text-slate-900 dark:text-slate-200 font-medium">
                         {difficulty === "strict" ? "Strict" : "Easy"}
                       </span>{" "}
@@ -1413,18 +1473,47 @@ export default function App() {
                     <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
                       Examiner prompt
                     </span>
-                    {mode === "theory" ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
-                        {activeTheoryTopic || "Theory"}
-                      </span>
-                    ) : (
-                      activeLine !== null && (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
-                          <Lock className="w-2.5 h-2.5" />
-                          Line {activeLine}
+                    <div className="flex items-center gap-1.5">
+                      {ttsSupported && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isSpeaking ? stopSpeaking() : speakQuestion(currentQuestion)
+                          }
+                          aria-label={isSpeaking ? "Stop reading question" : "Listen to question"}
+                          title={isSpeaking ? "Stop reading" : "Read question aloud"}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition cursor-pointer ${
+                            isSpeaking
+                              ? "bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-500/40"
+                              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-amber-400 dark:hover:border-amber-500/50"
+                          }`}
+                        >
+                          {isSpeaking ? (
+                            <>
+                              <VolumeX className="w-3 h-3" />
+                              <span>Stop</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3 h-3" />
+                              <span>Listen</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                      {mode === "theory" ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
+                          {activeTheoryTopic || "Theory"}
                         </span>
-                      )
-                    )}
+                      ) : (
+                        activeLine !== null && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/15 px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/35">
+                            <Lock className="w-2.5 h-2.5" />
+                            Line {activeLine}
+                          </span>
+                        )
+                      )}
+                    </div>
                   </div>
                   <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed">
                     {currentQuestion}
@@ -1446,7 +1535,7 @@ export default function App() {
                         }}
                         disabled={secondsLeft <= 0}
                         rows={5}
-                        placeholder="Explain your reasoning before the 30s clock hits zero..."
+                        placeholder="Explain your reasoning before the 60s clock hits zero..."
                         className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#05070E] px-3.5 py-2.5 pr-12 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-amber-500 dark:focus:border-amber-500/60 resize-none disabled:opacity-60"
                       />
 
